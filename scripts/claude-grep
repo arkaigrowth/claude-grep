@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""claude-grep — search your Claude Code session history (JSONL transcripts).
+
+Ranks past sessions by how well they match one or more search terms, then
+enriches the top hits with a human-readable title, the first real user prompt,
+the working directory / project, the activity date-range, per-term match counts,
+and a ready-to-run `claude --resume` command.
+
+Design: the heavy multi-gigabyte scan is delegated to ripgrep (fast, parallel).
+This script only opens the handful of top candidate files for enrichment — and
+even then it bounds work by reading just the head + tail of each file — so it
+stays fast regardless of how large the transcript store grows.
+
+Exit codes:  0 = matches found   1 = no matches   2 = usage/runtime error
+
+Requires: ripgrep (`rg`) on PATH. Pure Python 3 stdlib otherwise.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+DEFAULT_ROOT = Path.home() / ".claude" / "projects"
+
+# Heads-up scan budget: first prompt / summary / first timestamp all live near
+# the top of a transcript, even for resumed sessions. 600 lines is generous.
+HEAD_LINES = 600
+# Bytes read from the end of a file to recover the last timestamp cheaply.
+TAIL_BYTES = 96 * 1024
+# Minimum number of top-ranked candidates to enrich, giving post-enrichment
+# filters (project/date) headroom to still yield `--limit` results. Enrichment
+# scales with --limit, so a small default limit keeps an unfiltered query cheap.
+ENRICH_CAP = 60
+
+# Tolerate optional whitespace around the colon so pretty-printed JSONL parses too.
+TS_RE = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
+
+# Markers indicating a "user" event is not a genuine typed prompt and should be
+# skipped when hunting for the first real human message. Matched case-insensitively
+# against the start (or near-start) of the extracted text.
+SKIP_PREFIXES = (
+    "<local-command-caveat>",
+    "<command-name>",
+    "<command-message>",
+    "<command-args>",
+    "<command-stdout>",
+    "<command-contents>",
+    "caveat: the messages below",
+    "[system notification",
+    "[request interrupted",
+    "this session is being continued",
+)
+
+
+def eprint(*args: object) -> None:
+    print(*args, file=sys.stderr)
+
+
+def extract_text(content: object) -> str:
+    """Pull human-readable text from a message `content` that may be either a
+    plain string or a list of typed blocks. Only `text` blocks are kept; tool
+    results, tool calls, thinking, and images are ignored."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "text" and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+            elif isinstance(block, str):
+                parts.append(block)
+        return "\n".join(parts)
+    return str(content)
+
+
+def is_genuine_prompt(text: str) -> bool:
+    t = text.strip()
+    if not t:
+        return False
+    low = t.lower()
+    return not any(low.startswith(p) for p in SKIP_PREFIXES)
+
+
+def iter_head_lines(path: Path, limit: int):
+    """Yield up to `limit` parsed JSON objects from the start of a file,
+    skipping blank or malformed lines without crashing."""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i >= limit:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield json.loads(line)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+    except OSError:
+        return
+
+
+def last_timestamp(path: Path) -> str | None:
+    """Recover the final timestamp by reading only the tail of the file."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > TAIL_BYTES:
+                fh.seek(-TAIL_BYTES, os.SEEK_END)
+            chunk = fh.read()
+    except OSError:
+        return None
+    text = chunk.decode("utf-8", errors="replace")
+    matches = TS_RE.findall(text)
+    return matches[-1] if matches else None
+
+
+def short_date(ts: str | None) -> str:
+    if not ts:
+        return "?"
+    # ISO-8601 like 2026-03-12T06:05:27.844Z -> 2026-03-12
+    return ts[:10]
+
+
+def file_mtime(path: str) -> float:
+    """Filesystem mtime as a cheap, global proxy for a session's last activity."""
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def project_from(cwd: str | None, path: Path) -> str:
+    if cwd:
+        return Path(cwd).name or cwd
+    # Fall back to the encoded project dir name (parent of the .jsonl), trimming
+    # the common "-Users-<user>-" prefix for readability.
+    parent = path.parent.name
+    parent = re.sub(r"^-Users-[^-]+-", "", parent)
+    return parent or path.parent.name
+
+
+def enrich(path: Path) -> dict:
+    """Open a single transcript and extract title, first prompt, cwd, session id,
+    and first/last timestamps. Bounded to head + tail reads."""
+    title = None
+    first_prompt = None
+    cwd = None
+    session_id = None
+    first_ts = None
+
+    for obj in iter_head_lines(path, HEAD_LINES):
+        if not isinstance(obj, dict):
+            continue
+        if first_ts is None and isinstance(obj.get("timestamp"), str):
+            first_ts = obj["timestamp"]
+        if cwd is None and isinstance(obj.get("cwd"), str):
+            cwd = obj["cwd"]
+        if session_id is None and isinstance(obj.get("sessionId"), str):
+            session_id = obj["sessionId"]
+        if title is None and obj.get("type") == "summary" and isinstance(obj.get("summary"), str):
+            title = obj["summary"].strip()
+        if first_prompt is None and obj.get("type") == "user":
+            msg = obj.get("message")
+            if isinstance(msg, dict):
+                text = extract_text(msg.get("content"))
+                if is_genuine_prompt(text):
+                    first_prompt = " ".join(text.split())
+        # Stop early once we have everything cheap to get from the head. `title`
+        # is intentionally excluded: most sessions have no summary line, so it is
+        # derived from first_prompt below — waiting on it would defeat the break.
+        if first_prompt and cwd and session_id and first_ts:
+            break
+
+    if session_id is None:
+        session_id = path.stem  # filename stem == sessionId for top-level sessions
+    if title is None and first_prompt:
+        title = first_prompt[:80]
+
+    last_ts = last_timestamp(path)
+    resume = f"claude --resume {shlex.quote(session_id)}"
+    if cwd:
+        resume = f"cd {shlex.quote(cwd)} && {resume}"
+
+    return {
+        "session_id": session_id,
+        "title": title or "(untitled)",
+        "first_prompt": first_prompt or "",
+        "cwd": cwd or "",
+        "project": project_from(cwd, path),
+        "first_date": short_date(first_ts),
+        "last_date": short_date(last_ts),
+        "resume": resume,
+        "file": str(path),
+    }
+
+
+def rg_counts(term: str, root: Path, *, regex: bool, case_sensitive: bool) -> dict[str, int]:
+    """Return {path: matching_line_count} for one term via ripgrep."""
+    # -H forces the filename prefix even when root is a single file, keeping the
+    # "path:count" parse below valid in every case.
+    cmd = ["rg", "-c", "-H", "--no-messages", "--no-ignore", "--glob", "*.jsonl"]
+    if not case_sensitive:
+        cmd.append("-i")
+    if not regex:
+        cmd.append("-F")
+    cmd += ["-e", term, str(root)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode == 2:  # genuine ripgrep error (1 just means "no matches")
+        raise RuntimeError(f"ripgrep failed for term {term!r}: {proc.stderr.strip()}")
+    counts: dict[str, int] = {}
+    for line in proc.stdout.splitlines():
+        # Format is "path:count"; rpartition keeps colons that occur inside paths.
+        path, _, num = line.rpartition(":")
+        if path and num.isdigit():
+            counts[path] = int(num)
+    return counts
+
+
+def excluded(path: str, include_subagents: bool, excludes: list[str]) -> bool:
+    if not include_subagents and ("/subagents/" in path or "/workflows/" in path):
+        return True
+    return any(x in path for x in excludes)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="claude-grep",
+        description="Search Claude Code session history (JSONL transcripts) and rank matching sessions.",
+        epilog=(
+            "examples:\n"
+            "  claude-grep 'rate limiter' angular 'java backend'\n"
+            "  claude-grep 'auth refactor' --any --json | jq '.[].resume'\n"
+            "  claude-grep refactor --project billing-dashboard --since 2026-05-01\n"
+            "  claude-grep TODO --regex --files-only\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("terms", nargs="+", help="one or more search terms (literal by default)")
+    p.add_argument("--any", dest="any_", action="store_true", help="match ANY term (OR); default is ALL terms (AND)")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON (stable schema)")
+    p.add_argument("--limit", type=int, default=20, metavar="N", help="max results (default 20)")
+    p.add_argument("--root", type=Path, default=DEFAULT_ROOT, help=f"transcript root (default {DEFAULT_ROOT})")
+    p.add_argument("--project", metavar="SUBSTR", help="only sessions whose cwd/path contains SUBSTR")
+    p.add_argument("--since", metavar="YYYY-MM-DD", help="only sessions last active on/after this date")
+    p.add_argument("--until", metavar="YYYY-MM-DD", help="only sessions first active on/before this date")
+    p.add_argument("--regex", action="store_true", help="treat terms as ripgrep regexes (default: literal)")
+    p.add_argument("--case-sensitive", action="store_true", help="case-sensitive match (default: insensitive)")
+    p.add_argument("--include-subagents", action="store_true", help="include subagent/workflow transcripts")
+    p.add_argument("--include-current", action="store_true", help="include the current Claude session (auto-excluded when run inside Claude Code)")
+    p.add_argument("--exclude", action="append", default=[], metavar="SUBSTR", help="exclude paths containing SUBSTR (repeatable)")
+    p.add_argument("--files-only", action="store_true", help="print only ranked file paths")
+    p.add_argument("--sort", choices=("score", "recent"), default="score", help="ranking (default score)")
+    return p
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
+
+    if shutil.which("rg") is None:
+        eprint("claude-grep: ripgrep (rg) is required but was not found on PATH.")
+        return 2
+    if not args.root.exists():
+        eprint(f"claude-grep: transcript root does not exist: {args.root}")
+        return 2
+
+    # Validate AND normalize date filters up front. Lexical comparison is only
+    # correct for zero-padded YYYY-MM-DD, but strptime accepts "2026-5-1"; so we
+    # re-emit the canonical padded form. Truly invalid dates raise -> exit 2.
+    for attr in ("since", "until"):
+        val = getattr(args, attr)
+        if val is not None:
+            try:
+                setattr(args, attr, datetime.strptime(val, "%Y-%m-%d").strftime("%Y-%m-%d"))
+            except ValueError:
+                eprint(f"claude-grep: --{attr} must be a calendar date YYYY-MM-DD (got {val!r})")
+                return 2
+
+    terms = list(dict.fromkeys(args.terms))  # dedupe while preserving order
+
+    # 1) ripgrep does the heavy scan, once per term.
+    per_term: dict[str, dict[str, int]] = {}
+    try:
+        for term in terms:
+            per_term[term] = rg_counts(term, args.root, regex=args.regex, case_sensitive=args.case_sensitive)
+    except RuntimeError as exc:
+        eprint(f"claude-grep: {exc}")
+        return 2
+
+    # 2) combine path sets with AND (default) or OR (--any). `terms` is non-empty
+    #    (argparse nargs="+"), so set.intersection always has at least one set.
+    sets = [set(d.keys()) for d in per_term.values()]
+    paths = set().union(*sets) if args.any_ else set.intersection(*sets)
+
+    # 3) filter paths (current session, subagents/workflows, --exclude).
+    #    --project is intentionally NOT applied here: it must consult the parsed
+    #    `cwd`, and the encoded file path is a lossy ('/'->'-') proxy for it.
+    current_sid = None if args.include_current else os.environ.get("CLAUDE_CODE_SESSION_ID")
+    candidates = []
+    for path in paths:
+        if current_sid and Path(path).stem == current_sid:
+            continue
+        if excluded(path, args.include_subagents, args.exclude):
+            continue
+        score = sum(per_term[t].get(path, 0) for t in terms)
+        term_counts = {t: per_term[t].get(path, 0) for t in terms}
+        candidates.append({"file": path, "score": score, "term_counts": term_counts})
+
+    # Pre-rank before the bounded enrichment slice. For --sort recent use file
+    # mtime (global, cheap) so a recent low-score session isn't hidden by score.
+    if args.sort == "recent":
+        candidates.sort(key=lambda c: file_mtime(c["file"]), reverse=True)
+    else:
+        candidates.sort(key=lambda c: c["score"], reverse=True)
+
+    # 4) enrich a bounded top slice (extra headroom for post-enrichment filters).
+    enrich_n = min(len(candidates), max(args.limit * 2, ENRICH_CAP))
+    results = []
+    for cand in candidates[:enrich_n]:
+        meta = enrich(Path(cand["file"]))
+        # post-enrichment filters that need parsed fields
+        if args.project and args.project.lower() not in (meta["cwd"] + meta["file"]).lower():
+            continue
+        if args.since and meta["last_date"] != "?" and meta["last_date"] < args.since:
+            continue
+        if args.until and meta["first_date"] != "?" and meta["first_date"] > args.until:
+            continue
+        meta.update(score=cand["score"], term_counts=cand["term_counts"])
+        results.append(meta)
+
+    # Final ordering. Under --sort recent, unknown dates ("?") sort to the bottom.
+    if args.sort == "recent":
+        results.sort(key=lambda r: (r["last_date"] != "?", r["last_date"]), reverse=True)
+    else:
+        results.sort(key=lambda r: r["score"], reverse=True)
+    results = results[: args.limit]
+
+    # 5) output
+    if not results:
+        if args.json:
+            print("[]")
+        else:
+            eprint("claude-grep: no sessions matched.")
+        return 1
+
+    if args.json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+        return 0
+    if args.files_only:
+        for r in results:
+            print(r["file"])
+        return 0
+
+    for i, r in enumerate(results, 1):
+        counts = "  ".join(f"{t}={n}" for t, n in r["term_counts"].items())
+        print(f"#{i}  score {r['score']}   {r['first_date']} → {r['last_date']}   {r['project']}")
+        print(f"    title: {r['title']}")
+        if r["first_prompt"]:
+            snippet = r["first_prompt"]
+            print(f'    "{snippet[:160]}{"…" if len(snippet) > 160 else ""}"')
+        print(f"    terms: {counts}")
+        print(f"    resume: {r['resume']}")
+        print(f"    file: {r['file']}")
+        print()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -1,0 +1,2 @@
+{"type":"user","timestamp":"2026-05-02T09:00:00.000Z","cwd":"/Users/you/proj/dash","sessionId":"sessionBBBB","message":{"role":"user","content":"refactor the billing dashboard component"}}
+{"type":"assistant","timestamp":"2026-05-02T09:01:00.000Z","cwd":"/Users/you/proj/dash","sessionId":"sessionBBBB","message":{"role":"assistant","content":[{"type":"text","text":"I will refactor the dashboard now."}]}}
